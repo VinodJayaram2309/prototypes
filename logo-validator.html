@@ -596,6 +596,8 @@
     line-height:1.45;
   }
   .embed-note.show{ display:block; }
+  .download-btn[hidden]{ display:none; }
+  .export-url{ display:block; width:100%; box-sizing:border-box; margin-top:8px; }
 
   @media (max-width:700px){
     .workflow-intro{ grid-template-columns:1fr; }
@@ -744,7 +746,12 @@
             </div>
             <a class="download-btn" id="download-large" download>⬇ Download fixed logo</a>
             <p class="fix-note">Only empty canvas space is trimmed — the artwork itself is untouched, so the logo looks identical on every site, just exported at the right size.</p>
-            <p class="embed-note" id="embed-note-large">This page is embedded in an iframe. If a Save dialog doesn't appear, the fixed logo opens in this box instead — right-click it (or press Ctrl+S) and choose "Save Image As". No extra iframe permissions are needed.</p>
+            <div class="embed-note" id="embed-note-large" role="status">
+              <a class="download-btn" id="standalone-large" target="_blank" rel="noopener noreferrer" hidden>Open fixed logo in new tab</a>
+              <p id="export-status-large">Preparing export...</p>
+              <label for="export-url-large">Standalone export URL</label>
+              <textarea class="export-url" id="export-url-large" rows="2" readonly spellcheck="false"></textarea>
+            </div>
           </div>
         </div>
       </div>
@@ -1151,6 +1158,7 @@ function showFixed(slotKey, blob, w, h, filename, aspectWarning){
   const resultBox = $('fixresult-' + slotKey);
   const noteEl = resultBox.querySelector('.fix-note');
   const embedNote = $('embed-note-' + slotKey);
+  if (slotState[slotKey].fixedUrl) URL.revokeObjectURL(slotState[slotKey].fixedUrl);
   const url = URL.createObjectURL(blob);
 
   slotState[slotKey].fixedBlob = blob;
@@ -1171,8 +1179,69 @@ function showFixed(slotKey, blob, w, h, filename, aspectWarning){
   download.href = url;
   download.download = filename;
   download.textContent = `⬇ Download fixed logo (${w}×${h}px)`;
-  if (embedNote) embedNote.classList.toggle('show', window.top !== window.self);
+  const embedded = window.top !== window.self;
+  download.hidden = embedded;
+  if (embedNote) embedNote.classList.toggle('show', embedded);
+  if (embedded) prepareStandaloneExport(slotKey, blob, w, h, filename);
   resultBox.classList.add('show');
+}
+
+const MAX_EXPORT_BYTES = 256 * 1024;
+
+function prepareStandaloneExport(slotKey, blob, width, height, filename){
+  const link = $('standalone-' + slotKey);
+  const field = $('export-url-' + slotKey);
+  const status = $('export-status-' + slotKey);
+  const standalone = new URL(location.href);
+  standalone.hash = '';
+  link.hidden = true;
+  field.value = standalone.href;
+  status.textContent = 'Preparing export...';
+
+  function ready(dataUrl){
+    if (slotState[slotKey].fixedBlob !== blob) return;
+    if (dataUrl) standalone.hash = 'logo-export=' + encodeURIComponent(JSON.stringify({ dataUrl, width, height, filename }));
+    link.href = standalone.href;
+    field.value = standalone.href;
+    link.hidden = false;
+    status.textContent = dataUrl
+      ? 'Open the fixed logo in a new tab, then download. If the iframe blocks opening the tab or downloading there, copy this URL and paste it into the address bar of a manually opened tab.'
+      : 'Open the standalone validator in a new tab and upload your logo again to download. If the iframe blocks the tab, copy this URL and paste it into the address bar of a manually opened tab.';
+  }
+
+  if (blob.size > MAX_EXPORT_BYTES) { ready(null); return; }
+  const reader = new FileReader();
+  reader.onload = () => ready(reader.result);
+  reader.onerror = () => ready(null);
+  reader.readAsDataURL(blob);
+}
+
+function restoreStandaloneExport(){
+  if (window.top !== window.self || !location.hash.startsWith('#logo-export=')) return;
+  try {
+    if (location.hash.length > MAX_EXPORT_BYTES * 2) throw new Error('Export URL is too large');
+    const payload = JSON.parse(decodeURIComponent(location.hash.slice('#logo-export='.length)));
+    const match = typeof payload.dataUrl === 'string' && payload.dataUrl.match(/^data:(image\/png|image\/svg\+xml);base64,([A-Za-z0-9+/=]+)$/);
+    if (!match || !Number.isInteger(payload.width) || !Number.isInteger(payload.height)
+      || payload.width < 1 || payload.height < 1 || payload.width > 10000 || payload.height > 10000) throw new Error('Invalid export');
+    const binary = atob(match[2]);
+    if (binary.length > MAX_EXPORT_BYTES) throw new Error('Export is too large');
+    const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+    const extension = match[1] === 'image/png' ? 'png' : 'svg';
+    showFixed('large', new Blob([bytes], { type: match[1] }), payload.width, payload.height, `logo-fixed.${extension}`, null);
+    $('autofix-large').classList.add('show');
+    $('fixresult-large').scrollIntoView({ block: 'center' });
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (error) {}
+  } catch (error) {
+    const note = $('embed-note-large');
+    note.classList.add('show');
+    $('autofix-large').classList.add('show');
+    $('fixresult-large').classList.add('show');
+    $('download-large').hidden = true;
+    $('standalone-large').hidden = true;
+    $('export-status-large').textContent = 'The export URL is invalid or incomplete. Upload your logo again to create a new export.';
+    $('export-url-large').value = location.href.split('#')[0];
+  }
 }
 
 async function saveFixedLogo(event, slotKey){
@@ -1180,6 +1249,7 @@ async function saveFixedLogo(event, slotKey){
   if (!state || !state.fixedBlob) return;
   event.preventDefault();
 
+  if (window.top !== window.self) return;
   const filename = event.currentTarget.download || `${slotKey}-logo-fixed`;
   if ('showSaveFilePicker' in window) {
     try {
@@ -1190,17 +1260,20 @@ async function saveFixedLogo(event, slotKey){
       return;
     } catch (error) {
       if (error.name === 'AbortError') return;
-      // Picker unavailable/blocked (e.g. sandboxed iframe) — fall through to the manual-save fallback below.
     }
   }
 
-  // A frame can always navigate itself, even when sandboxed without "allow-downloads"/"allow-popups".
-  // So instead of a forced download, open the fixed file in this same frame and let the user save it
-  // manually (Ctrl+S or right-click → Save As) — no extra sandbox tokens required on the parent iframe.
-  const reader = new FileReader();
-  reader.onload = () => { window.location.href = reader.result; };
-  reader.readAsDataURL(state.fixedBlob);
+  const url = state.fixedUrl || URL.createObjectURL(state.fixedBlob);
+  state.fixedUrl = url;
+  const fallback = document.createElement('a');
+  fallback.href = url;
+  fallback.download = filename;
+  document.body.appendChild(fallback);
+  fallback.click();
+  fallback.remove();
 }
+
+window.addEventListener('hashchange', restoreStandaloneExport);
 
 function renderInBar(barEl, src, isSvg){
   barEl.innerHTML = '';
@@ -1290,7 +1363,10 @@ const CURRENT_LOGO_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAJ8AAAAaCAYAAACpZo6LAAAACXB
   const bar = $('bar-large');
   slotState.large = { isSvg: false, variant: 'land' };
   const img = renderInBar(bar, src, false);
-  img.onload = () => analyzeImage(img, 'large');
+  img.onload = () => {
+    analyzeImage(img, 'large');
+    restoreStandaloneExport();
+  };
 })();
 </script>
 
